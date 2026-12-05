@@ -1,27 +1,25 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the Roblox games most likely to pass 100k visits
-in the 30 days after the snapshot.
+"""Undervisited Radar v2: rank the games likeliest to pass 100k visits in
+the 30 days after the snapshot. Reads one snapshot from /input/<id>.in,
+writes {"ranked": [...]} to /output/<id>.out (argv[1]/argv[2] override for
+local tests). Stdlib only, deterministic, no network, ~0.1 s per case.
 
-Approach (fitted on the 12 public practice weeks, 13/13 passed at the 0.4 bar):
-  * Eligibility: visits < 25,000 only.
-  * Spike rejection: a one-day jump >5x the median of prior nonzero days and
-    >3.5x the previous day is a spike, not growth. The series is truncated
-    at the spike, so level and slope come from the pre-spike days only.
-  * Growth: log-linear slope of the (despiked) daily series, blended with an
-    early-vs-late median ratio. Short histories are shrunk hard: a 4-day
-    launch ramp is not evidence of 30 days of fast growth.
-  * Projection: visits + sum of 30 days of level * (1 + r)^t, with r nudged
-    by favorites share and session length (staying power, noisy but real).
-    Rank by projected total, discounted by history length.
-  * Week guard: platform drift of established games separates the week
-    kinds. When the platform is shrinking (drift < 0.82) nothing breaks
-    out, so the answer is the empty list. In a viral week the list is
-    filled to 10 and fresh launches join at the back; otherwise only
-    strong candidates are listed (extra picks dilute the score).
-  * Names, creators, ids and dates carry no signal and are never used.
-
-Stdlib only, deterministic, no network. Reads /input/<id>.in, writes
-/output/<id>.out (argv[1]/argv[2] override the paths for local testing).
+Method: only games under 25,000 visits are eligible. A one-day jump over
+5x the median of prior nonzero days (and 3.5x the previous day) is a spike,
+not growth, so the series is cut there; no breakout in the 12 practice
+weeks ever had one, while 240 non-breakouts did. Growth is the log-linear
+slope of the despiked series blended with an early/late median ratio,
+shrunk for short histories and capped by history length. The projection
+compounds that rate for 30 days off the recent level, nudged a little by
+favorites share and session length (staying power). Established-game drift
+names the week: under 0.82 nothing breaks out, so the answer is empty;
+over 1.10 it is viral and the list fills to 10. v2 changes: outside viral
+weeks the list is capped at 5 (picks past rank 3 in quiet weeks never hit
+in practice and only dilute the score), and a veto drops any pick with
+favorites under 3% and sessions under 10 minutes unless its projected
+margin tops 3x. Fresh launches (3 or fewer nonzero days) can only join the
+back of a viral list, with last-day level >= 700 and favorites >= 6%.
+Names, creators, ids and dates carry no signal and are never used.
 """
 
 import json
@@ -30,28 +28,29 @@ import os
 import statistics
 import sys
 
-ELIGIBLE_MAX = 25000
-BREAKOUT_TARGET = 100000
-FORECAST_DAYS = 30
+CAP = 25000          # eligibility: visits under this
+TARGET = 100000      # breakout threshold
+DAYS = 30            # forecast horizon
+NEED = 1.3           # projected total / TARGET to list a game
+FILL = 0.85          # lower bar used only to fill a viral-week list to 10
+SHRINK = 0.9         # global slope shrinkage; growth rarely persists fully
+RMAX = 0.28          # hard cap on the daily growth rate in the projection
+DRIFT_EMPTY = 0.82   # established-game drift below this => no-breakout week
+DRIFT_VIRAL = 1.10   # established-game drift above this => viral week
+SHORT = 5            # non-viral list cap
+LVL_LAUNCH = 700     # last-day level a launch needs to join a viral list
+FAV_LAUNCH = 0.06    # favorites share a launch needs as well
+VETO_FAV = 0.03      # veto: favorites below this ...
+VETO_SESS = 10.0     # ... and sessions below this ...
+VETO_MARGIN = 3.0    # ... unless the projected margin clears this
 
-# Calibration (from the public practice weeks).
-MARGIN_MIN = 1.3        # projected total / 100k needed to list a game
-FILL_MIN = 0.85         # lower bar used only to fill a viral-week list to 10
-SHRINK = 0.9            # global slope shrinkage (growth rarely persists fully)
-RCAP = 0.28             # hard cap on the daily growth rate used in projection
-NZCAP_BASE = 0.06       # growth-rate cap for a game with no history...
-NZCAP_PER = 0.014       # ...plus this per nonzero day of history
-LAUNCH_LEVEL = 700      # a fresh launch needs this last-day level to be listed
-DRIFT_EMPTY = 0.82      # established-game drift below this => no-breakout week
-DRIFT_VIRAL = 1.10      # established-game drift above this => viral week
 
-
-def med(xs):
+def _med(xs):
     return statistics.median(xs) if xs else 0.0
 
 
-def log_slope(xs, ys):
-    """Least-squares slope of ys (log daily visits) on xs (day indices)."""
+def _slope(xs, ys):
+    """Least-squares slope of log daily visits on day index."""
     if len(xs) < 2:
         return 0.0
     mx = sum(xs) / len(xs)
@@ -62,35 +61,34 @@ def log_slope(xs, ys):
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
 
 
-def find_spike(d):
+def _spike(d):
     """Index of the first spike day, or None.
 
-    A spike is an abrupt jump: the day's visits exceed 5x the median of
-    the prior nonzero days AND 3.5x the previous day. Steady growers rise
-    gradually (day-to-day jumps stay under ~2.5x), so they never trip this.
+    A spike jumps over 5x the median of the prior nonzero days and over
+    3.5x the previous day. Steady growers rise gradually and never trip it.
     """
     for i in range(3, len(d)):
         if d[i - 1] <= 0:
             continue
-        prior_nz = [v for v in d[:i] if v > 0]
-        if len(prior_nz) < 3:
+        prior = [v for v in d[:i] if v > 0]
+        if len(prior) < 3:
             continue
-        pm = med(prior_nz)
+        pm = _med(prior)
         if pm > 0 and d[i] > 5.0 * pm and d[i] > 3.5 * d[i - 1]:
             return i
     return None
 
 
-def analyze_game(g):
-    """Extract level, growth rate and quality signals for one game.
+def _features(g):
+    """Level, growth rate, quality signals for one game, or None.
 
-    Returns None when the game has no usable daily history. A fresh launch
-    (3 or fewer nonzero days) is flagged separately: its level is known but
-    its growth rate is not estimable from the snapshot.
+    Returns a dict; "launch" is True when 3 or fewer days have visits, so
+    no slope can be estimated and only the last-day level is carried.
     """
     raw = g.get("daily_visits") or []
     d = [float(v) for v in raw]
-    if not d:
+    nz = [i for i, v in enumerate(d) if v > 0]
+    if not nz:
         return None
     visits = g.get("visits") or 0
     try:
@@ -107,156 +105,132 @@ def analyze_game(g):
         sess = float(g.get("avg_session_min") or 0)
     except (TypeError, ValueError):
         sess = 0.0
-
-    nz_idx = [i for i, v in enumerate(d) if v > 0]
-    nz = len(nz_idx)
-    if nz == 0:
-        return None
-    if nz <= 3:
-        return {"id": g.get("id"), "launch": True, "level": d[nz_idx[-1]],
-                "nz": nz, "visits": visits, "fav": fav, "sess": sess}
-
-    spike = find_spike(d)
-    dd = d[:spike] if spike is not None else list(d)
+    if len(nz) <= 3:
+        return {"id": g.get("id"), "launch": True, "level": d[nz[-1]],
+                "visits": visits, "fav": fav, "sess": sess, "nz": len(nz)}
+    cut = _spike(d)
+    dd = d[:cut] if cut is not None else list(d)
     if len(dd) < 3:
         dd = list(d)
-
-    level = med(dd[-4:])
     xs = [i for i, v in enumerate(dd) if v > 0]
     ys = [math.log(dd[i]) for i in xs]
-    r = log_slope(xs, ys)
-    early = med(dd[:5])
-    late = med(dd[-5:])
+    r = _slope(xs, ys)
+    early = _med(dd[:5])
+    late = _med(dd[-5:])
     if early > 0 and late > 0 and len(dd) >= 6:
-        r2 = (math.log(late) - math.log(early)) / max(1, len(dd) - 5)
-    else:
-        r2 = r
-    r = 0.5 * (r + r2)
-    return {"id": g.get("id"), "launch": False, "level": level, "r": r,
-            "nz": nz, "visits": visits, "fav": fav, "sess": sess,
-            "spiked": spike is not None}
+        r = 0.5 * (r + (math.log(late) - math.log(early)) / max(1, len(dd) - 5))
+    return {"id": g.get("id"), "launch": False, "level": _med(dd[-4:]),
+            "r": r, "visits": visits, "fav": fav, "sess": sess,
+            "nz": len(nz), "spiked": cut is not None}
 
 
-def project(a):
-    """Projected total visits 30 days after the snapshot, or None for launches."""
-    if a["launch"]:
-        return None
+def _total(a):
+    """Projected total visits 30 days out for a non-launch game."""
     nzf = 0.5 + 0.5 * min(a["nz"], 14) / 14.0
-    rcap_eff = min(RCAP, NZCAP_BASE + NZCAP_PER * a["nz"])
-    r = max(-0.02, min(rcap_eff, a["r"] * SHRINK * nzf))
-    # Staying power nudges the growth rate a little: favorites share and
-    # session length both separate breakouts from non-breakouts in practice,
-    # but noisily, so the nudge is kept small.
-    q = 0.0
-    q += max(-0.15, min(0.15, (a["fav"] - 0.05) * 1.5))
+    rcap = min(RMAX, 0.06 + 0.014 * a["nz"])
+    r = max(-0.02, min(rcap, a["r"] * SHRINK * nzf))
+    q = max(-0.15, min(0.15, (a["fav"] - 0.05) * 1.5))
     q += max(-0.10, min(0.10, (a["sess"] - 13.0) * 0.008))
-    r = max(-0.02, min(rcap_eff, r * (1.0 + q)))
-    total = float(a["visits"])
+    r = max(-0.02, min(rcap, r * (1.0 + q)))
+    tot = float(a["visits"])
     v = a["level"]
-    for _ in range(FORECAST_DAYS):
+    for _ in range(DAYS):
         v *= (1.0 + r)
-        total += v
-    return total
+        tot += v
+    return tot
 
 
-def platform_drift(games):
-    """Drift of the established games: mean daily visits of the last 3 days
-    over the first 3 days, using only games with >=25,000 visits, a full
-    nonzero history, and no spike day (spikes would inflate the totals).
+def _drift(games):
+    """Drift of established games: mean daily visits of the last 3 days
+    over the first 3 days. Uses games with >=25,000 visits, a full nonzero
+    history and no spike day; falls back to all games when there are none.
 
     Practice weeks: no-breakout 0.70-0.78, quiet/normal 0.84-0.95,
-    viral 1.21-1.25 -- a clean separation on all three sides.
+    viral 1.21-1.25 -- clean separation on all three sides.
     """
     n = 0
     for g in games:
-        d = g.get("daily_visits") or []
-        n = max(n, len(d))
+        n = max(n, len(g.get("daily_visits") or []))
     if n == 0:
         return 1.0
     est = []
     for g in games:
         d = g.get("daily_visits") or []
-        if (g.get("visits") or 0) >= ELIGIBLE_MAX and len(d) == n \
-                and all(v > 0 for v in d) and find_spike([float(v) for v in d]) is None:
+        if (g.get("visits") or 0) >= CAP and len(d) == n \
+                and all(v > 0 for v in d) \
+                and _spike([float(v) for v in d]) is None:
             est.append(g)
     pool = est if est else games
     tot = [0.0] * n
     for g in pool:
-        d = g.get("daily_visits") or []
-        for k, v in enumerate(d):
+        for k, v in enumerate(g.get("daily_visits") or []):
             tot[k] += float(v)
     first = sum(tot[:3]) / 3.0
     last = sum(tot[-3:]) / 3.0
-    if first <= 0:
-        return 1.0
-    return last / first
+    return last / first if first > 0 else 1.0
 
 
-def rank_games(snap):
-    """Return the ranked list of game ids, at most 10, likeliest first."""
+def _vetoed(a):
+    """Low staying power on both signals and no overwhelming projection."""
+    return a["fav"] < VETO_FAV and a["sess"] < VETO_SESS \
+        and a["margin"] < VETO_MARGIN
+
+
+def rank(snap):
+    """Ranked game ids, at most 10, likeliest first."""
     games = snap.get("games") or []
-    drift = platform_drift(games)
+    drift = _drift(games)
+    if drift < DRIFT_EMPTY:
+        return []
     viral = drift > DRIFT_VIRAL
-
     scored = []
     launches = []
     for g in games:
-        if (g.get("visits") or 0) >= ELIGIBLE_MAX:
+        if (g.get("visits") or 0) >= CAP:
             continue
-        a = analyze_game(g)
+        a = _features(g)
         if a is None or a.get("id") is None:
             continue
         if a["launch"]:
             launches.append(a)
             continue
-        proj = project(a)
-        if proj is None:
-            continue
-        a["margin"] = proj / BREAKOUT_TARGET
+        a["margin"] = _total(a) / TARGET
         # Rank by projected margin discounted by history length: a 4-day
-        # launch ramp must not outrank a month-long steady grower.
-        a["rankkey"] = a["margin"] * (0.55 + 0.45 * min(a["nz"], 14) / 14.0)
+        # ramp must not outrank a month-long steady grower.
+        a["key"] = a["margin"] * (0.55 + 0.45 * min(a["nz"], 14) / 14.0)
         scored.append(a)
-    scored.sort(key=lambda a: (-a["rankkey"], str(a["id"])))
-
-    # No-breakout guard: when the whole platform is shrinking this hard,
-    # no game reaches 100k, and any pick scores 0 while [] scores 1.
-    if drift < DRIFT_EMPTY:
-        return []
-
-    picks = [a for a in scored if a["margin"] >= MARGIN_MIN][:10]
+    scored.sort(key=lambda a: (-a["key"], str(a["id"])))
+    cap = 10 if viral else SHORT
+    picks = [a for a in scored if a["margin"] >= NEED and not _vetoed(a)][:cap]
     if viral:
-        # In a viral week the denominator is already 10 ranks, so filling
-        # the list costs nothing; fresh launches join at the back.
         extra = [a for a in scored
-                 if a not in picks and a["margin"] >= FILL_MIN]
+                 if a not in picks and a["margin"] >= FILL and not _vetoed(a)]
         picks = picks + extra[:10 - len(picks)]
         launches.sort(key=lambda a: (-a["level"], str(a["id"])))
         for a in launches:
             if len(picks) >= 10:
                 break
-            if a["level"] >= LAUNCH_LEVEL:
+            if a["level"] >= LVL_LAUNCH and a["fav"] >= FAV_LAUNCH:
                 picks.append(a)
     return [a["id"] for a in picks]
 
 
-def find_input():
-    """Locate the single *.in file under /input (argv overrides for tests)."""
+def _paths():
+    """(input path, output path): argv overrides, else /input + /output."""
     if len(sys.argv) >= 3:
         return sys.argv[1], sys.argv[2]
-    in_dir = "/input"
     try:
-        names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+        names = sorted(n for n in os.listdir("/input") if n.endswith(".in"))
     except OSError:
         names = []
     if not names:
         return None, None
-    case_id = names[0][:-3]
-    return os.path.join(in_dir, names[0]), os.path.join("/output", case_id + ".out")
+    cid = names[0][:-3]
+    return os.path.join("/input", names[0]), os.path.join("/output", cid + ".out")
 
 
 def main():
-    in_path, out_path = find_input()
+    in_path, out_path = _paths()
     ranked = []
     if in_path is not None:
         try:
@@ -265,13 +239,13 @@ def main():
         except (OSError, ValueError):
             snap = {"games": []}
         try:
-            ranked = rank_games(snap)
+            ranked = rank(snap)
         except Exception:
             ranked = []
     if out_path is not None:
-        out_dir = os.path.dirname(out_path)
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
+        d = os.path.dirname(out_path)
+        if d:
+            os.makedirs(d, exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"ranked": ranked}) + "\n")
 
