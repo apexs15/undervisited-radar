@@ -62,11 +62,8 @@ def _slope(xs, ys):
 
 
 def _spike(d):
-    """Index of the first spike day, or None.
-
-    A spike jumps over 5x the median of the prior nonzero days and over
-    3.5x the previous day. Steady growers rise gradually and never trip it.
-    """
+    """Index of the first spike day, or None (jump >5x prior-nonzero median
+    and >3.5x the previous day; steady growers never trip it)."""
     for i in range(3, len(d)):
         if d[i - 1] <= 0:
             continue
@@ -81,10 +78,8 @@ def _spike(d):
 
 def _features(g):
     """Level, growth rate, quality signals for one game, or None.
-
-    Returns a dict; "launch" is True when 3 or fewer days have visits, so
-    no slope can be estimated and only the last-day level is carried.
-    """
+    "launch" is True when 3 or fewer days have visits, so no slope can be
+    estimated and only the last-day level is carried."""
     raw = g.get("daily_visits") or []
     d = [float(v) for v in raw]
     nz = [i for i, v in enumerate(d) if v > 0]
@@ -142,12 +137,9 @@ def _total(a):
 
 def _drift(games):
     """Drift of established games: mean daily visits of the last 3 days
-    over the first 3 days. Uses games with >=25,000 visits, a full nonzero
-    history and no spike day; falls back to all games when there are none.
-
-    Practice weeks: no-breakout 0.70-0.78, quiet/normal 0.84-0.95,
-    viral 1.21-1.25 -- clean separation on all three sides.
-    """
+    over the first 3 days (>=25k visits, full nonzero history, no spike;
+    all games as fallback). Practice: no-breakout 0.70-0.78, quiet/normal
+    0.84-0.95, viral 1.21-1.25."""
     n = 0
     for g in games:
         n = max(n, len(g.get("daily_visits") or []))
@@ -195,8 +187,6 @@ def rank(snap):
             launches.append(a)
             continue
         a["margin"] = _total(a) / TARGET
-        # Rank by projected margin discounted by history length: a 4-day
-        # ramp must not outrank a month-long steady grower.
         a["key"] = a["margin"] * (0.55 + 0.45 * min(a["nz"], 14) / 14.0)
         scored.append(a)
     scored.sort(key=lambda a: (-a["key"], str(a["id"])))
